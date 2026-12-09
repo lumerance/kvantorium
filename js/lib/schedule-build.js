@@ -21,6 +21,11 @@ const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0
 const parse = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
 export const weekdayIdx = (s) => (parse(s).getDay() + 6) % 7;   // пн = 0
 
+/** По субботам доступны только первые шесть уроков. */
+export function daySlots(date, slotsPerDay = DEFAULT_TIMES.length) {
+  return weekdayIdx(date) === 5 ? Math.min(6, slotsPerDay) : slotsPerDay;
+}
+
 /** Учебные дни заезда: без воскресений, без суббот при пятидневке. */
 export function schoolDays(from, to, fiveDay) {
   const out = [];
@@ -112,10 +117,11 @@ function combos(arr, k) {
 }
 
 /** Одна попытка расстановки. */
-function attempt(days, groups, slotsPerDay, rnd) {
+function attempt(days, groups, slotsPerDay, rnd, schoolFirst) {
   const weeks = daysByWeek(days);
-  const load = Object.fromEntries(days.map(d => [d, 0]));
-  const dayPlan = Object.fromEntries(days.map(d => [d, []]));
+  const limits = Object.fromEntries(days.map(d => [d, daySlots(d, slotsPerDay)]));
+  const rows = Object.fromEntries(days.map(d => [d, { start: 0, end: 0, firstIsDo: false, lastIsDo: false }]));
+  const grid = Object.fromEntries(days.map(d => [d, Array(slotsPerDay).fill('')]));
   const placed = Object.fromEntries(groups.map(g => [g.code, 0]));
   const problems = [];
   let penalty = 0;
@@ -132,8 +138,9 @@ function attempt(days, groups, slotsPerDay, rnd) {
     }
     return { g, plan };
   });
-  // сначала группы с самыми «плотными» неделями
-  plans.sort((a, b) => (Math.max(...b.plan.map(p => p.count)) - Math.max(...a.plan.map(p => p.count))) || (rnd() - 0.5));
+  // Плотные недели размещаем раньше, порядок сопоставимых групп меняем между попытками.
+  for (const p of plans) p.priority = Math.max(...p.plan.map(w => w.count)) + rnd();
+  plans.sort((a, b) => (schoolFirst ? Number(!!a.g.isDo) - Number(!!b.g.isDo) : 0) || b.priority - a.priority);
 
   for (const { g, plan } of plans) {
     plan.forEach((p, wi) => {
@@ -143,19 +150,51 @@ function attempt(days, groups, slotsPerDay, rnd) {
       const k = Math.min(sizes.length, wd.length);
       let best = null, bestScore = Infinity;
       for (const set of combos(wd, k)) {
-        if (set.some((d, i) => load[d] + sizes[i] > slotsPerDay)) continue;
-        let score = set.reduce((a, d, i) => a + (load[d] + sizes[i]) ** 2, 0) / 10;
-        for (let i = 1; i < set.length; i++) if (days.indexOf(set[i]) - days.indexOf(set[i - 1]) === 1) score += 1.2;
-        score += rnd() * 0.6;
-        if (score < bestScore) { bestScore = score; best = set; }
+        const lastStart = Math.min(...set.map((d, i) => limits[d] - sizes[i]));
+        for (let start = 0; start <= lastStart; start++) {
+          const fits = set.every((d, i) => {
+            const row = rows[d];
+            if (row.start === row.end) return true;
+            // Приставляем блок вплотную к краю, сохраняя порядок «сеть → ДО».
+            return (start + sizes[i] === row.start && (!g.isDo || row.firstIsDo)) ||
+              (start === row.end && (g.isDo || !row.lastIsDo));
+          });
+          if (!fits) continue;
+          let score = set.reduce((sum, d, i) => {
+            const { start: left, end: right } = rows[d];
+            const load = right - left;
+            return sum + ((load + sizes[i]) ** 2 - load ** 2) / 10;
+          }, 0);
+          for (let i = 1; i < set.length; i++) if (wd.indexOf(set[i]) - wd.indexOf(set[i - 1]) === 1) score += 1.2;
+          const preferred = g.isDo && !schoolFirst ? Math.min(8, lastStart) : 0;
+          score += Math.abs(start - preferred) * 0.3 + rnd() * 2;
+          if (score < bestScore) { bestScore = score; best = { set, start }; }
+        }
       }
-      if (!best) { problems.push(`${g.code}: в ${wi + 1}-й неделе не хватило места.`); penalty += 100; return; }
-      best.forEach((d, i) => { load[d] += sizes[i]; dayPlan[d].push({ code: g.code, size: sizes[i], isDo: !!g.isDo }); placed[g.code] += sizes[i]; });
+      if (!best) {
+        problems.push(`${g.code}: в ${wi + 1}-й неделе не хватило места для блоков на одной строке.`);
+        penalty += 100 * sizes.reduce((sum, size) => sum + size, 0);
+        return;
+      }
+      best.set.forEach((d, i) => {
+        const row = rows[d];
+        const end = best.start + sizes[i];
+        if (row.start === row.end || best.start < row.start) {
+          row.start = best.start;
+          row.firstIsDo = !!g.isDo;
+        }
+        if (end > row.end) {
+          row.end = end;
+          row.lastIsDo = !!g.isDo;
+        }
+        grid[d].fill(g.code, best.start, end);
+        placed[g.code] += sizes[i];
+      });
     });
   }
-  const loads = Object.values(load);
+  const loads = Object.values(rows).map(row => row.end - row.start);
   penalty += Math.max(...loads) - Math.min(...loads) + problems.length * 50;
-  return { dayPlan, placed, problems, penalty };
+  return { grid, placed, problems, penalty };
 }
 
 /**
@@ -164,36 +203,39 @@ function attempt(days, groups, slotsPerDay, rnd) {
  *   grid[date][slot] = код группы или ''.
  *
  * Правила: блоки по 2–3 урока подряд, у группы в неделю все блоки одного
- * размера (либо по 2, либо по 3), не больше одного блока группы в день;
+ * размера (либо по 2, либо по 3) и начинаются с одного урока;
+ * не больше одного блока группы в день; по субботам — первые шесть уроков;
  * у педагога в день нет «окон»: уроки идут подряд, школьные группы — с утра,
  * группы ДО — следом; если в день только ДО — ближе к вечеру.
  */
 export function buildSchedule({ days, groups, slotsPerDay = 13, variant = 0 }) {
   const rnd = rng(variant + 1);
-  const grid = Object.fromEntries(days.map(d => [d, Array(slotsPerDay).fill('')]));
-  if (!days.length) return { grid, placed: {}, problems: ['Нет учебных дней в выбранном периоде.'] };
+  if (!days.length) return { grid: {}, placed: {}, problems: ['Нет учебных дней в выбранном периоде.'] };
 
   let best = null;
   for (let t = 0; t < 40; t++) {
-    const r = attempt(days, groups, slotsPerDay, rnd);
+    const r = attempt(days, groups, slotsPerDay, rnd, t % 2 === 1);
     if (!best || r.penalty < best.penalty) best = r;
     if (best.penalty <= 1) break;
-  }
-
-  const doStart = Math.min(8, slotsPerDay - 1);              // 9-й урок, 15:00
-  for (const d of days) {
-    const school = best.dayPlan[d].filter(b => !b.isDo).sort(() => rnd() - 0.5);
-    const extra = best.dayPlan[d].filter(b => b.isDo).sort(() => rnd() - 0.5);
-    const total = [...school, ...extra].reduce((a, b) => a + b.size, 0);
-    let pos = school.length ? 0 : Math.max(0, Math.min(doStart, slotsPerDay - total));
-    for (const b of [...school, ...extra]) { for (let j = 0; j < b.size; j++) grid[d][pos + j] = b.code; pos += b.size; }
   }
 
   const problems = [...best.problems];
   for (const g of groups) if (g.hours > 0 && best.placed[g.code] < g.hours && !problems.some(p => p.startsWith(g.code + ':'))) {
     problems.push(`${g.code}: поставлено ${best.placed[g.code]} из ${g.hours} ч.`);
   }
-  return { grid, placed: best.placed, problems };
+  return { grid: best.grid, placed: best.placed, problems };
+}
+
+/** Один цвет на код группы во всех таблицах и счётчиках. */
+export function groupHues(codes, ...grids) {
+  const allCodes = new Set(codes);
+  for (const grid of grids) {
+    for (const row of Object.values(grid || {})) {
+      for (const code of row) if (code) allCodes.add(code);
+    }
+  }
+  // Разносим соседние группы по цветовому кругу, сохраняя уникальность оттенков.
+  return new Map([...allCodes].sort().map((code, i) => [code, (i * 137.507764) % 360]));
 }
 
 /** Сколько уроков каждой группы стоит в сетке (после ручной правки). */
@@ -204,7 +246,7 @@ export function countPlaced(grid) {
 }
 
 /** Нарушения правил в сетке: больше 3 уроков группы в день, уроки не подряд,
- *  разные размеры блоков у группы в одну неделю, «окна» у педагога. */
+ *  размер и начало блока в пределах недели, дневной лимит и «окна». */
 export function checkGrid(grid) {
   const issues = [];
   const runsOf = (row) => {
@@ -219,14 +261,28 @@ export function checkGrid(grid) {
     }
     const filled = row.map((c, i) => (c ? i : -1)).filter(i => i >= 0);
     if (filled.length && filled[filled.length - 1] - filled[0] + 1 !== filled.length) {
-      issues.push({ date: d, code: '', text: 'окно в расписании педагога' });
+      issues.push({ date: d, code: '', rule: 'gap', text: 'окно в расписании педагога' });
+    }
+    if (row.slice(daySlots(d)).some(Boolean)) {
+      issues.push({ date: d, code: '', rule: 'day-limit', text: `доступны только первые ${daySlots(d)} уроков` });
     }
   }
   for (const w of daysByWeek(Object.keys(grid).sort())) {
-    const sizes = {};
-    for (const d of w.days) for (const [c, idx] of Object.entries(runsOf(grid[d]))) (sizes[c] = sizes[c] || new Set()).add(idx.length);
-    for (const [c, set] of Object.entries(sizes)) if (set.size > 1) {
-      issues.push({ date: w.days[0], code: c, text: `${c}: в одну неделю и по ${[...set].sort().join(', и по ')} урока — должно быть одинаково` });
+    const groups = new Map();
+    for (const d of w.days) for (const [c, idx] of Object.entries(runsOf(grid[d]))) {
+      if (!groups.has(c)) groups.set(c, { sizes: new Set(), starts: new Map() });
+      const { sizes, starts } = groups.get(c);
+      sizes.add(idx.length);
+      if (idx.length >= 2) starts.set(d, idx[0]);
+    }
+    for (const [c, { sizes, starts }] of groups) {
+      const first = starts.values().next().value;
+      for (const [date, start] of starts) if (start !== first) {
+        issues.push({ date, code: c, rule: 'block-start', text: `${c}: блоки недели должны начинаться с одного номера урока` });
+      }
+      if (sizes.size > 1) {
+        issues.push({ date: w.days[0], code: c, text: `${c}: в одну неделю и по ${[...sizes].sort().join(', и по ')} урока — должно быть одинаково` });
+      }
     }
   }
   return issues;

@@ -11,7 +11,7 @@
 //    в строках уроков номер жирный, время и группы — обычным.
 import { buildDocx } from '../lib/docx-write.js';
 import { xmlEsc } from '../lib/zip-write.js';
-import { weeksOf } from '../lib/schedule-build.js';
+import { daySlots, groupHues, weeksOf } from '../lib/schedule-build.js';
 
 const short = (iso) => { const [y, m, d] = iso.split('-'); return `${d}.${m}.${y.slice(2)}`; };
 const dm = (iso) => { const [, m, d] = iso.split('-'); return `${d}.${m}`; };
@@ -37,8 +37,19 @@ function para(runs, { jc = null, line = 240, sz = null, b = false } = {}) {
 
 const pageBreak = () => `<w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:br w:type="page"/></w:r></w:p>`;
 
-function cell(width, paras, { span = 1 } = {}) {
-  return `<w:tc><w:tcPr><w:tcW w:w="${width}" w:type="dxa"/>${span > 1 ? `<w:gridSpan w:val="${span}"/>` : ''}</w:tcPr>` +
+// Светлая заливка того же оттенка, что в предпросмотре, для чёрного текста.
+function groupFill(hue) {
+  const channel = (offset) => {
+    const k = (offset + hue / 30) % 12;
+    const value = 0.84 - 0.12 * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+    return Math.round(255 * value).toString(16).padStart(2, '0');
+  };
+  return [0, 8, 4].map(channel).join('').toUpperCase();
+}
+
+function cell(width, paras, { span = 1, fill = null } = {}) {
+  return `<w:tc><w:tcPr><w:tcW w:w="${width}" w:type="dxa"/>${span > 1 ? `<w:gridSpan w:val="${span}"/>` : ''}` +
+    `${fill ? `<w:shd w:val="clear" w:color="auto" w:fill="${fill}"/>` : ''}</w:tcPr>` +
     `${paras.length ? paras.join('') : para([])}</w:tc>`;
 }
 
@@ -60,7 +71,7 @@ function tbl(grid, rows, { borders = true } = {}) {
 /**
  * @param {object} o
  *  {school:{name, locality, director}, kv:{title, head}, yearLabel, place, shift,
- *   direction, days, fiveDay, grid, times, comment,
+ *   direction, days, fiveDay, grid, times, comment, groupCodes?,
  *   second:{enabled, direction, first, grid?} — блок второго педагога
  *   (grid — его уроки, если подтянуты по ссылке коллеги; иначе пустой)}
  */
@@ -96,6 +107,7 @@ export async function buildScheduleDocx(o) {
 
   /* --- недели: каждая с нового листа --- */
   const weeks = weeksOf(o.days, o.fiveDay);
+  const hues = groupHues(o.groupCodes || [], o.grid, o.second?.enabled && o.second.grid);
   const n = o.fiveDay ? 5 : 6;
   const dayW = Math.floor((TABLE_W - FIRST_COL) / n);
   const grid = [FIRST_COL, ...Array.from({ length: n }, (_, i) => (i === n - 1 ? TABLE_W - FIRST_COL - dayW * (n - 1) : dayW))];
@@ -121,7 +133,12 @@ export async function buildScheduleDocx(o) {
       o.times.forEach((t, i) => {
         rows.push(row([
           cell(FIRST_COL, [para([run(`${i + 1}`, { b: true }), run(`. ${t}`)])]),
-          ...w.days.map((d, k) => cell(grid[k + 1], [para(cells && d.date && cells[d.date]?.[i] ? run(cells[d.date][i]) : [])])),
+          ...w.days.map((d, k) => {
+            const unavailable = d.date && i >= daySlots(d.date, o.times.length);
+            const code = d.date && !unavailable && cells?.[d.date]?.[i];
+            const fill = unavailable ? 'E6E6E6' : code ? groupFill(hues.get(code)) : null;
+            return cell(grid[k + 1], [para(code ? run(code) : [])], { fill });
+          }),
         ]));
       });
     };

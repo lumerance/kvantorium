@@ -11,7 +11,7 @@ import { getState, update, allAgglomerations, viewedAgg } from '../core/store.js
 import { isDoCode } from '../parsers/schedule.js';
 import { programHours, defaultShiftHours } from '../parsers/ktp.js';
 import { placeOfAgg, placeTitle } from '../data/places.js';
-import { buildSchedule, schoolDays, countPlaced, checkGrid, weeksOf, weekdayIdx, DEFAULT_TIMES } from '../lib/schedule-build.js';
+import { buildSchedule, schoolDays, countPlaced, checkGrid, daySlots, groupHues, weeksOf, weekdayIdx, DEFAULT_TIMES } from '../lib/schedule-build.js';
 import { buildScheduleDocx } from '../exporters/schedule-docx.js';
 import { accountName } from '../core/cloud.js';
 import { readShare } from '../core/share.js';
@@ -32,13 +32,6 @@ function yearLabel(from) {
   const [y, m] = (from || new Date().toISOString()).split('-').map(Number);
   const a = m >= 9 ? y : y - 1;
   return `${a} - ${a + 1}`;
-}
-
-/** Цвет группы в предпросмотре — стабильный по коду. */
-function hue(code) {
-  let x = 0;
-  for (const ch of code) x = (x * 31 + ch.charCodeAt(0)) >>> 0;
-  return x % 360;
 }
 
 /** Группы агломерации с часами на заезд. */
@@ -343,6 +336,7 @@ export function openScheduleGenerator() {
     const two = state.second.enabled && state.grid2;
     if (two) for (const d of days) if (!state.grid2[d]) state.grid2[d] = Array(DEFAULT_TIMES.length).fill('');
     const codes = state.groups.filter(g => g.on).map(g => g.code);
+    const hues = groupHues([...codes, ...(two ? state.groups2.map(g => g.code) : [])], state.grid, two && state.grid2);
     const placed = countPlaced(Object.fromEntries(days.map(d => [d, state.grid[d]])));
     const issues = checkGrid(Object.fromEntries(days.map(d => [d, state.grid[d]])));
     const bad = new Set(issues.map(i => `${i.date}|${i.code}`));
@@ -350,13 +344,15 @@ export function openScheduleGenerator() {
 
     const cellSel = (grid, codes, bad, d, i) => {
       const v = grid[d][i] || '';
+      const unavailable = i >= daySlots(d);
+      if (unavailable && !v) return '—';
       const sel = h('select', {
-        class: 'sg-cell' + (v ? ' on' : '') + (bad.has(`${d}|${v}`) ? ' bad' : ''),
-        style: v ? `--h:${hue(v)}` : null,
+        class: 'sg-cell' + (v ? ' on' : '') + (unavailable || bad.has(`${d}|${v}`) || bad.has(`${d}|`) ? ' bad' : ''),
+        style: v ? `--h:${hues.get(v)}` : null,
         'aria-label': `${shortDate(d)}, ${i + 1} урок`,
         onChange: (e) => { grid[d][i] = e.target.value; saveDraft(); step2(); },
-      }, h('option', { value: '' }, '—'), ...codes.map(c => h('option', { value: c, selected: c === v }, c)),
-        v && !codes.includes(v) ? h('option', { value: v, selected: true }, v) : null);
+      }, h('option', { value: '' }, '—'), ...(unavailable ? [] : codes).map(c => h('option', { value: c, selected: c === v }, c)),
+        v && (unavailable || !codes.includes(v)) ? h('option', { value: v, selected: true }, v) : null);
       return sel;
     };
 
@@ -370,17 +366,22 @@ export function openScheduleGenerator() {
     const counterRow = (groups, placed) => h('div', { class: 'sg-counters' }, ...groups.map(g => {
       const n = placed[g.code] || 0;
       const ok = n === Number(g.hours);
-      return h('span', { class: 'sg-count' + (ok ? ' ok' : ' warn'), style: `--h:${hue(g.code)}`, title: ok ? 'Часы совпадают' : `Нужно ${g.hours} ч` },
+      return h('span', { class: 'sg-count' + (ok ? ' ok' : ' warn'), style: `--h:${hues.get(g.code)}`, title: ok ? 'Часы совпадают' : `Нужно ${g.hours} ч` },
         h('i', {}), h('span', { class: 'mono' }, g.code), h('b', { class: 'mono' }, `${n}/${g.hours}`));
     }));
     const counters = counterRow(state.groups.filter(g => g.on), placed);
+
+    const issueSummary = (items) => h('p', { class: 'sg-issues' }, icon('alert', 15),
+      items.slice(0, 4).map(i => `${shortDate(i.date)}: ${i.text}`).join(' · ') +
+      (items.length > 4 ? ` · и ещё ${items.length - 4}` : ''));
 
     // блок второго педагога (подтянут по ссылке коллеги) — тоже можно править
     let secondPart = [];
     if (two) {
       const g2 = Object.fromEntries(days.map(d => [d, state.grid2[d]]));
       const placed2 = countPlaced(g2);
-      const bad2 = new Set(checkGrid(g2).map(i => `${i.date}|${i.code}`));
+      const issues2 = checkGrid(g2);
+      const bad2 = new Set(issues2.map(i => `${i.date}|${i.code}`));
       const codes2 = state.groups2.map(g => g.code);
       // одна и та же группа у обоих педагогов в один урок — подсветить
       const clash = days.flatMap(d => DEFAULT_TIMES.map((_, i) => (state.grid[d][i] && state.grid[d][i] === state.grid2[d][i] ? `${shortDate(d)}, ${i + 1} ур.` : null))).filter(Boolean);
@@ -391,6 +392,7 @@ export function openScheduleGenerator() {
           ' В Word блок пойдёт ' + (state.second.first ? 'выше' : 'ниже') + ' вашего.'),
         state.groups2.some(g => g.hours > 0) ? counterRow(state.groups2.filter(g => g.hours > 0), placed2) : null,
         clash.length ? h('p', { class: 'sg-issues' }, icon('alert', 15), `Одна группа у двух педагогов одновременно: ${clash.slice(0, 4).join(', ')}${clash.length > 4 ? '…' : ''}`) : null,
+        issues2.length ? issueSummary(issues2) : null,
         ...weeks.map(w => weekTable(w, state.grid2, codes2, bad2)),
       ];
     }
@@ -404,7 +406,7 @@ export function openScheduleGenerator() {
           h('button', { type: 'button', class: 'btn primary', onClick: exportDocx }, icon('download', 16), 'Скачать Word'))),
       counters,
       issues.length
-        ? h('p', { class: 'sg-issues' }, icon('alert', 15), issues.slice(0, 4).map(i => `${shortDate(i.date)}: ${i.text}`).join(' · ') + (issues.length > 4 ? ` · и ещё ${issues.length - 4}` : ''))
+        ? issueSummary(issues)
         : h('p', { class: 'muted', style: { fontSize: '12.5px', margin: '0 0 10px' } },
           'Клетку можно поменять — выберите другую группу или «—». Правки сохраняются сами, к ним можно вернуться позже.' +
           (state.second.enabled && !two ? ' В Word будет ещё пустой блок второго педагога с теми же датами и уроками.' : '')),
@@ -415,7 +417,14 @@ export function openScheduleGenerator() {
 
   async function exportDocx() {
     const days = schoolDays(state.from, state.to, state.fiveDay);
-    const issues = checkGrid(Object.fromEntries(days.map(d => [d, state.grid[d]])));
+    const grids = [state.grid];
+    if (state.second.enabled && state.grid2) grids.push(state.grid2);
+    const issues = grids.flatMap(grid => checkGrid(Object.fromEntries(days.map(d => [d, grid[d] || []]))));
+    const blocking = issues.find(issue => issue.rule);
+    if (blocking) {
+      toast(`Исправьте расписание перед выгрузкой: ${shortDate(blocking.date)} · ${blocking.text}`, 'err', 6000);
+      return;
+    }
     try {
       saveDraft();
       const place = placeOf();
@@ -423,6 +432,7 @@ export function openScheduleGenerator() {
         school: state.school, kv: state.kv, yearLabel: yearLabel(state.from),
         place: placeTitle(place), shift: state.shift, direction: state.direction,
         days, fiveDay: state.fiveDay, grid: state.grid, times: DEFAULT_TIMES, comment: state.comment,
+        groupCodes: [...state.groups.filter(g => g.on), ...(grids.length > 1 ? state.groups2 : [])].map(g => g.code),
         second: { ...state.second, grid: state.second.enabled && state.grid2 ? state.grid2 : null },
       });
       download(`Расписание ${place ? place + ' ' : ''}${state.shift} заезд.docx`, blob);
